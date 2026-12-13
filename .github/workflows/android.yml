@@ -18,14 +18,14 @@ jobs:
       run:
         working-directory: android
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
       - name: Build debug APK and run unit tests
-        run: ./gradlew --no-daemon --stacktrace assembleDebug testDebugUnitTest :core:model:test :core:network:test
+        run: ./gradlew --no-daemon --continue assembleDebug testDebugUnitTest :core:model:test :core:network:test
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
