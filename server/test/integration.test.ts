@@ -54,7 +54,7 @@ describe("http + auth + mcp", () => {
     const r = await s.req("POST", "/api/v1/setup", { code, password: "longpassword" });
     expect(r.status).toBe(200);
     token = r.json.mcpToken as string;
-    expect(token).toMatch(/^brain_/);
+    expect(token).toMatch(/^brk_/);
     expect(fs.existsSync(path.join(s.dataDir, "setup-code.txt"))).toBe(false);
     expect((fs.statSync(path.join(s.dataDir, "config.json")).mode & 0o777).toString(8)).toBe("600");
     expect((await s.req("GET", "/api/v1/tree")).status).toBe(200);

@@ -3,11 +3,16 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Config } from "./config.js";
+import type { DeviceStore, Scope } from "./devices.js";
 
 const COOKIE = "brain_session";
 const SESSION_DAYS = 30;
 
-export type AuthKind = "session" | "token" | null;
+/** Who is calling and what they may do. */
+export type Principal =
+  | { kind: "session"; scope: "full" }
+  | { kind: "legacy"; scope: "full" }
+  | { kind: "device"; scope: Scope; deviceId: string; deviceName: string };
 
 function sign(secret: string, payload: string) {
   return createHmac("sha256", secret).update(payload).digest("base64url");
@@ -34,9 +39,18 @@ function readCookie(req: IncomingMessage, name: string): string | null {
   return null;
 }
 
-export function authenticate(cfg: Config, req: IncomingMessage): AuthKind {
+export function authenticate(cfg: Config, devices: DeviceStore, req: IncomingMessage): Principal | null {
   const auth = req.headers.authorization;
-  if (auth?.startsWith("Bearer ")) return cfg.checkToken(auth.slice(7).trim()) ? "token" : null;
+  if (auth?.startsWith("Bearer ")) {
+    const t = auth.slice(7).trim();
+    const d = devices.check(t);
+    if (d) return { kind: "device", scope: d.scope, deviceId: d.id, deviceName: d.name };
+    if (cfg.checkToken(t)) {
+      cfg.legacyTokenLastUsed = Date.now();
+      return { kind: "legacy", scope: "full" };
+    }
+    return null;
+  }
   const c = readCookie(req, COOKIE);
   if (!c || !cfg.data.passwordHash) return null;
   const [payload, sig] = c.split(".");
@@ -46,7 +60,7 @@ export function authenticate(cfg: Config, req: IncomingMessage): AuthKind {
   const b = Buffer.from(sig);
   if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
   if (Number(payload) < Date.now()) return null;
-  return "session";
+  return { kind: "session", scope: "full" };
 }
 
 /** Simple global login throttle: exponential delay after repeated failures. */

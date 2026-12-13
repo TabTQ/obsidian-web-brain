@@ -306,9 +306,13 @@ export interface SearchResult {
   matches: SearchMatch[];
   /** true if the file name itself matched */
   nameMatch: boolean;
+  /** Relevance score (higher is better). */
+  score: number;
 }
 
-export function search(index: MetadataIndex, query: string, opts: { limit?: number; contextLines?: number; caseSensitive?: boolean } = {}): SearchResult[] {
+export type SearchSort = "relevance" | "path";
+
+export function search(index: MetadataIndex, query: string, opts: { limit?: number; contextLines?: number; caseSensitive?: boolean; sort?: SearchSort } = {}): SearchResult[] {
   const q = query.trim();
   if (!q) return [];
   const ast = parseQuery(q);
@@ -361,10 +365,56 @@ export function search(index: MetadataIndex, query: string, opts: { limit?: numb
         if (ranges.length) matches.push({ line: i, text: lines[i], ranges: ranges.sort((a, b) => a[0] - b[0]) });
       }
     }
-    results.push({ path: f.path, matches, nameMatch });
-    if (results.length >= limit) break;
+    const score = relevance({ index, path: f.path, name, needles, matches, caseSensitive: !!opts.caseSensitive, mtime: f.mtime, headingLines: new Set((meta?.headings ?? []).map((h) => h.pos.line)) });
+    results.push({ path: f.path, matches, nameMatch, score });
+    if (opts.sort === "path" && results.length >= limit) break;
   }
-  return results;
+  if (opts.sort !== "path") results.sort((a, b) => b.score - a.score || naturalCompare(a.path, b.path));
+  return results.slice(0, limit);
+}
+
+/**
+ * Rank a matching note: the note's own name counts most, then aliases, tags
+ * and headings, then how often the words appear, with a small boost for notes
+ * edited recently.
+ */
+function relevance(o: {
+  index: MetadataIndex;
+  path: string;
+  name: string;
+  needles: { text?: string; re?: RegExp; cs: boolean }[];
+  matches: SearchMatch[];
+  caseSensitive: boolean;
+  mtime: number;
+  headingLines: Set<number>;
+}): number {
+  let score = 0;
+  const fold = (x: string, cs: boolean) => (cs ? x : x.toLowerCase());
+  const aliases = o.index.aliases(o.path);
+  const tags = o.index.noteTags(o.path);
+  const folder = o.path.includes("/") ? o.path.slice(0, o.path.lastIndexOf("/")) : "";
+  for (const nd of o.needles) {
+    if (!nd.text) continue;
+    const cs = nd.cs || o.caseSensitive;
+    const t = fold(nd.text, cs);
+    const name = fold(o.name, cs);
+    if (name === t) score += 100;
+    else if (name.startsWith(t)) score += 45;
+    else if (name.includes(t)) score += 30;
+    if (aliases.some((a) => fold(a, cs) === t)) score += 60;
+    else if (aliases.some((a) => fold(a, cs).includes(t))) score += 20;
+    if (tags.some((g) => fold(g.replace(/^#/, ""), cs).split("/").includes(t.replace(/^#/, "")))) score += 15;
+    if (folder && fold(folder, cs).includes(t)) score += 5;
+  }
+  let headingHits = 0;
+  for (const m of o.matches) if (o.headingLines.has(m.line)) headingHits++;
+  score += Math.min(headingHits, 3) * 8;
+  // Diminishing returns on raw hits so one huge note doesn't drown the rest.
+  const hits = o.matches.reduce((n, m) => n + m.ranges.length, 0);
+  score += Math.log2(1 + hits) * 4;
+  const ageDays = (Date.now() - o.mtime) / 86_400_000;
+  if (ageDays >= 0 && ageDays < 30) score += 3 * (1 - ageDays / 30);
+  return Math.round(score * 100) / 100;
 }
 
 // ---------- fuzzy scoring (quick switcher), behavior per traced prepareFuzzySearch ----------

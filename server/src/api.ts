@@ -5,6 +5,8 @@ import { issueSession, clearSession, LoginThrottle } from "./auth.js";
 import type { Brain, VaultSettings } from "./brain.js";
 import { DEFAULT_SETTINGS } from "./brain.js";
 import type { Config } from "./config.js";
+import { cleanName, parseScope, type DeviceStore } from "./devices.js";
+import { IdempotencyCache } from "./idempotency.js";
 import type { GitSync } from "./git.js";
 import { Router, sendFile, type Ctx } from "./http.js";
 import { safeVaultPath } from "./paths.js";
@@ -17,9 +19,30 @@ function str(v: unknown, name: string, required = true): string {
   throw new HttpError(400, `"${name}" must be a string`, "invalid");
 }
 
-export function buildApi(deps: { brain: Brain; cfg: Config; git: GitSync; throttle: LoginThrottle }) {
-  const { brain, cfg, git, throttle } = deps;
+export const SERVER_VERSION = "0.2.0";
+
+export function buildApi(deps: { brain: Brain; cfg: Config; git: GitSync; throttle: LoginThrottle; devices: DeviceStore; dataDir: string }) {
+  const { brain, cfg, git, throttle, devices } = deps;
   const r = new Router();
+  const idem = new IdempotencyCache(deps.dataDir);
+
+  // Keep pinned notes pointing at the right files when notes move or go away.
+  brain.on("renamed", (from: string, to: string) => {
+    const i = cfg.data.pinned.indexOf(from);
+    if (i !== -1) {
+      cfg.data.pinned[i] = to;
+      cfg.save();
+    }
+  });
+  brain.on("deleted", (p: string) => {
+    if (cfg.data.pinned.includes(p)) {
+      cfg.data.pinned = cfg.data.pinned.filter((x) => x !== p);
+      cfg.save();
+    }
+  });
+
+  // ----- health (public, so a phone can check it reached the right server before pairing) -----
+  r.get("/api/v1/health", () => ({ ok: true, service: "obsidian-web-brain", version: SERVER_VERSION, setupComplete: cfg.setupComplete }));
   const src = (ctx: Ctx) => (ctx.req.headers.authorization ? "api" : "ui") as "api" | "ui";
 
   // ----- setup & auth (unauthenticated routes are whitelisted in main.ts) -----
@@ -29,10 +52,12 @@ export function buildApi(deps: { brain: Brain; cfg: Config; git: GitSync; thrott
     const b = await ctx.json<{ code?: string; password?: string }>();
     if (!cfg.setupCode || str(b.code, "code").trim() !== cfg.setupCode) throw new HttpError(403, "Wrong setup code. Find it in the service log or in setup-code.txt in the data directory.", "bad_code");
     await cfg.setPassword(str(b.password, "password"));
-    const token = cfg.rotateToken();
+    // New installs get a per-device key for their first MCP client instead of a shared token.
+    const { key, device } = devices.create("First MCP client", "full");
+    cfg.retireToken();
     cfg.finishSetup();
     issueSession(cfg, ctx.res);
-    return { ok: true, mcpToken: token };
+    return { ok: true, mcpToken: key, device };
   });
   r.post("/api/v1/auth/login", async (ctx) => {
     const wait = throttle.check();
@@ -51,15 +76,58 @@ export function buildApi(deps: { brain: Brain; cfg: Config; git: GitSync; thrott
     clearSession(ctx.res);
     return { ok: true };
   });
-  r.get("/api/v1/auth/me", () => ({ ok: true }));
-  r.get("/api/v1/auth/token", () => ({ token: cfg.data.mcpToken }));
-  r.post("/api/v1/auth/token/rotate", () => ({ token: cfg.rotateToken() }));
+  r.get("/api/v1/auth/me", (ctx) => {
+    const w = ctx.who!;
+    return { ok: true, kind: w.kind, scope: w.scope, device: w.kind === "device" ? { id: w.deviceId, name: w.deviceName } : null };
+  });
+  // The shared (legacy) token. Kept working until the user retires it.
+  r.get("/api/v1/auth/token", () => ({ token: cfg.data.mcpToken, retired: cfg.data.legacyTokenRetired, lastUsedAt: cfg.legacyTokenLastUsed }), "session");
+  r.post("/api/v1/auth/token/rotate", () => ({ token: cfg.rotateToken() }), "session");
+  r.post("/api/v1/auth/token/retire", () => {
+    cfg.retireToken();
+    return { ok: true };
+  }, "session");
   r.post("/api/v1/auth/password", async (ctx) => {
     const b = await ctx.json<{ current?: string; next?: string }>();
     if (!(await cfg.verifyPassword(str(b.current, "current")))) throw new HttpError(401, "Current password is wrong", "bad_password");
     await cfg.setPassword(str(b.next, "next"));
     issueSession(cfg, ctx.res);
     return { ok: true };
+  }, "session");
+
+  // ----- devices and access -----
+  r.get("/api/v1/devices", () => ({
+    devices: devices.list(),
+    sharedToken: { active: !!cfg.data.mcpToken, lastUsedAt: cfg.legacyTokenLastUsed },
+    pendingPairings: devices.pendingPairings(),
+  }), "full");
+  r.post("/api/v1/devices", async (ctx) => {
+    const b = await ctx.json<{ name?: string; scope?: string }>();
+    return devices.create(cleanName(b.name), parseScope(b.scope ?? "write"));
+  }, "full");
+  r.put("/api/v1/devices/:id", async (ctx) => {
+    const b = await ctx.json<{ name?: string; scope?: string }>();
+    return devices.update(ctx.params.id, b);
+  }, "full");
+  r.delete("/api/v1/devices/:id", (ctx) => {
+    devices.revoke(ctx.params.id);
+    return { ok: true };
+  }, "full");
+  r.post("/api/v1/devices/pair/start", async (ctx) => {
+    const b = await ctx.json<{ name?: string; scope?: string }>();
+    return devices.startPairing(cleanName(b.name, "Phone"), parseScope(b.scope ?? "write"));
+  }, "full");
+  r.post("/api/v1/devices/pair/cancel", async (ctx) => {
+    const b = await ctx.json<{ code?: string }>();
+    devices.cancelPairing(str(b.code, "code"));
+    return { ok: true };
+  }, "full");
+  // Public: the phone has no key yet. Codes are single use, expire in 10 minutes,
+  // and five wrong tries cancel every open code.
+  r.post("/api/v1/devices/pair/finish", async (ctx) => {
+    if (!cfg.setupComplete) throw new HttpError(503, "Setup required", "setup_required");
+    const b = await ctx.json<{ code?: string; name?: string }>();
+    return devices.finishPairing(b.code, b.name);
   });
 
   // ----- vault reads -----
@@ -71,7 +139,8 @@ export function buildApi(deps: { brain: Brain; cfg: Config; git: GitSync; thrott
   r.get("/api/v1/resolve", (ctx) => ({ path: brain.resolveLink(str(ctx.query("link"), "link"), ctx.query("source") ?? "") }));
   r.get("/api/v1/search", (ctx) => {
     const q = ctx.query("q") ?? "";
-    return { query: q, results: brain.search(q, { limit: Number(ctx.query("limit") ?? 200) }) };
+    const sort = ctx.query("sort") === "path" ? "path" : "relevance";
+    return { query: q, results: brain.search(q, { limit: Number(ctx.query("limit") ?? 200), sort }) };
   });
   r.get("/api/v1/switcher", (ctx) => {
     const q = ctx.query("q") ?? "";
@@ -154,6 +223,56 @@ export function buildApi(deps: { brain: Brain; cfg: Config; git: GitSync; thrott
   });
   r.delete("/api/v1/property", (ctx) => brain.removeProperty(str(ctx.query("path"), "path"), str(ctx.query("key"), "key"), src(ctx)));
 
+  // ----- quick capture (phone share sheet, widget, offline outbox) -----
+  // Idempotency-Key makes retries from the phone's outbox safe: the same key
+  // returns the first result instead of appending twice.
+  r.post("/api/v1/capture", async (ctx) => {
+    const b = await ctx.json<{ text?: string; to?: string; path?: string; title?: string }>();
+    const text = str(b.text, "text");
+    if (!text.trim()) throw new HttpError(400, "Nothing to capture", "invalid");
+    const who = ctx.who!;
+    const owner = who.kind === "device" ? who.deviceId : who.kind;
+    const keyHeader = ctx.req.headers["idempotency-key"];
+    const key = typeof keyHeader === "string" && keyHeader.trim() ? `${owner}:${keyHeader.trim().slice(0, 128)}` : null;
+    if (key) {
+      const prev = idem.get(key);
+      if (prev) return { ...prev, replayed: true };
+    }
+    const to = b.to ?? "daily";
+    let out: { path: string; etag: string };
+    if (to === "daily") {
+      const { path: daily } = await brain.daily(new Date(), src(ctx));
+      out = await brain.append(daily, text, src(ctx));
+    } else if (to === "note") {
+      out = await brain.append(str(b.path, "path"), text, src(ctx));
+    } else if (to === "new") {
+      const title = (str(b.title, "title", false).trim() || text.trim().split("\n")[0]).replace(/[\\/:*?"<>|#^[\]]/g, " ").trim().slice(0, 80) || "Capture";
+      const rel = brain.availablePath(cfg.data.settings.newNoteFolder, title, "md");
+      const c = await brain.create(rel, text.endsWith("\n") ? text : text + "\n", src(ctx));
+      out = { path: c.path, etag: c.etag };
+    } else throw new HttpError(400, '"to" must be daily, note or new', "invalid");
+    const result = { ok: true, path: out.path, etag: out.etag };
+    if (key) idem.set(key, result);
+    return result;
+  });
+
+  // ----- pinned notes -----
+  r.get("/api/v1/pins", () => ({ paths: cfg.data.pinned.filter((p) => brain.index.files.has(p)) }));
+  r.put("/api/v1/pins", async (ctx) => {
+    const b = await ctx.json<{ paths?: unknown }>();
+    if (!Array.isArray(b.paths) || b.paths.some((p) => typeof p !== "string")) throw new HttpError(400, '"paths" must be a list of note paths', "invalid");
+    const seen = new Set<string>();
+    const next: string[] = [];
+    for (const p of b.paths as string[]) {
+      const rel = brain.resolvePathArg(p);
+      if (!brain.index.files.has(rel)) throw new HttpError(404, `Note not found: ${p}`, "not_found");
+      if (!seen.has(rel)) next.push(rel), seen.add(rel);
+    }
+    cfg.data.pinned = next.slice(0, 50);
+    cfg.save();
+    return { paths: cfg.data.pinned };
+  });
+
   // ----- templates & daily -----
   r.get("/api/v1/templates", () => brain.templates());
   r.get("/api/v1/template/render", (ctx) => brain.renderTemplate(str(ctx.query("path"), "path"), ctx.query("title") ?? "").then((text) => ({ text })));
@@ -186,21 +305,26 @@ export function buildApi(deps: { brain: Brain; cfg: Config; git: GitSync; thrott
     cfg.data.settings = next;
     cfg.save();
     return next;
-  });
+  }, "full");
 
   // ----- git -----
+  // Git setup and sync are admin actions: only the browser session or a "full" key.
+  const admin = {
+    get: (p: string, h: Parameters<Router["get"]>[1]) => r.get(p, h, "full"),
+    post: (p: string, h: Parameters<Router["post"]>[1]) => r.post(p, h, "full"),
+  };
   r.get("/api/v1/git/status", () => git.status());
-  r.get("/api/v1/git/log", () => git.log());
-  r.post("/api/v1/git/key", async (ctx) => {
+  admin.get("/api/v1/git/log", () => git.log());
+  admin.post("/api/v1/git/key", async (ctx) => {
     const b = await ctx.json<{ regenerate?: boolean }>();
     return { publicKey: await git.ensureKey(!!b.regenerate) };
   });
-  r.post("/api/v1/git/hostkey", async (ctx) => {
+  admin.post("/api/v1/git/hostkey", async (ctx) => {
     const b = await ctx.json<{ remote?: string }>();
     const s = await git.scanHostKey(str(b.remote, "remote"));
     return { host: s.host, fingerprint: s.fingerprint, pinned: s.pinned, matchesPinned: s.matchesPinned };
   });
-  r.post("/api/v1/git/connect", async (ctx) => {
+  admin.post("/api/v1/git/connect", async (ctx) => {
     const b = await ctx.json<{ remote?: string; branch?: string; authorName?: string; authorEmail?: string; fingerprint?: string }>();
     return git.connect({
       remote: str(b.remote, "remote"),
@@ -210,19 +334,19 @@ export function buildApi(deps: { brain: Brain; cfg: Config; git: GitSync; thrott
       acceptFingerprint: str(b.fingerprint, "fingerprint"),
     });
   });
-  r.post("/api/v1/git/disconnect", () => {
+  admin.post("/api/v1/git/disconnect", () => {
     git.disconnect();
     return git.status();
   });
-  r.post("/api/v1/git/commit", async (ctx) => {
+  admin.post("/api/v1/git/commit", async (ctx) => {
     const b = await ctx.json<{ message?: string }>();
     const committed = await git.commitPending(b.message ? str(b.message, "message") : "Manual commit");
     return { committed, status: git.status() };
   });
-  r.post("/api/v1/git/sync", () => git.sync("manual"));
-  r.post("/api/v1/git/pull", () => git.sync("pull"));
-  r.get("/api/v1/git/conflicts", () => git.conflicts);
-  r.post("/api/v1/git/resolve", async (ctx) => {
+  admin.post("/api/v1/git/sync", () => git.sync("manual"));
+  admin.post("/api/v1/git/pull", () => git.sync("pull"));
+  admin.get("/api/v1/git/conflicts", () => git.conflicts);
+  admin.post("/api/v1/git/resolve", async (ctx) => {
     const b = await ctx.json<{ resolutions?: Record<string, { choice: "ours" | "theirs" | "manual"; content?: string }> }>();
     if (!b.resolutions || typeof b.resolutions !== "object") throw new HttpError(400, "resolutions required", "invalid");
     return git.resolve(b.resolutions);

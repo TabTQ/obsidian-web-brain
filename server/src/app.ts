@@ -5,6 +5,7 @@ import { buildApi } from "./api.js";
 import { authenticate, LoginThrottle } from "./auth.js";
 import { Brain, type BrainEvent } from "./brain.js";
 import { Config, type Env } from "./config.js";
+import { DeviceStore, scopeAllows } from "./devices.js";
 import { GitSync } from "./git.js";
 import { makeCtx, sendError, sendJson, serveStatic } from "./http.js";
 import { McpServer } from "./mcp.js";
@@ -16,20 +17,29 @@ export interface App {
   git: GitSync;
   cfg: Config;
   vault: Vault;
+  devices: DeviceStore;
   listen: () => Promise<number>;
   close: () => Promise<void>;
 }
 
 export async function createApp(env: Env): Promise<App> {
   const cfg = new Config(env.dataDir);
+  const devices = new DeviceStore(env.dataDir);
   const vault = new Vault(env.vaultDir);
   const brain = new Brain(vault, () => cfg.data.settings);
   const git = new GitSync(cfg, brain, env.vaultDir);
   const throttle = new LoginThrottle();
-  const api = buildApi({ brain, cfg, git, throttle });
+  const api = buildApi({ brain, cfg, git, throttle, devices, dataDir: env.dataDir });
   const mcp = new McpServer(brain);
 
-  const PUBLIC = new Set(["GET /api/v1/setup/status", "POST /api/v1/setup", "POST /api/v1/auth/login", "POST /api/v1/auth/logout"]);
+  const PUBLIC = new Set([
+    "GET /api/v1/health",
+    "GET /api/v1/setup/status",
+    "POST /api/v1/setup",
+    "POST /api/v1/auth/login",
+    "POST /api/v1/auth/logout",
+    "POST /api/v1/devices/pair/finish",
+  ]);
 
   const CSP = [
     "default-src 'self'",
@@ -92,31 +102,41 @@ export async function createApp(env: Env): Promise<App> {
 
     if (pathname === "/mcp" || pathname === "/mcp/") {
       if (!originAllowed(req)) throw new HttpError(403, "Origin not allowed");
-      if (authenticate(cfg, req) !== "token") {
+      const who = authenticate(cfg, devices, req);
+      if (!who || who.kind === "session") {
         res.writeHead(401, { "WWW-Authenticate": 'Bearer realm="brain"', "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Missing or invalid bearer token" }));
         return;
       }
-      return mcp.handle(req, res);
+      if (who.kind === "legacy") res.setHeader("X-Brain-Warning", "shared-token; create a device key in Settings > Devices and access");
+      return mcp.handle(req, res, who.scope);
     }
 
     if (pathname.startsWith("/api/")) {
       if (!originAllowed(req)) throw new HttpError(403, "Origin not allowed", "origin");
       const key = `${req.method} ${pathname}`;
-      const kind = authenticate(cfg, req);
-      if (!PUBLIC.has(key)) {
+      const who = authenticate(cfg, devices, req);
+      const isPublic = PUBLIC.has(key);
+      if (!isPublic) {
         if (!cfg.setupComplete) throw new HttpError(503, "Setup required", "setup_required");
-        if (!kind) throw new HttpError(401, "Not logged in", "unauthenticated");
+        if (!who) throw new HttpError(401, "Not logged in", "unauthenticated");
         // CSRF defence for cookie sessions: require a custom header on state changes.
-        if (kind === "session" && req.method !== "GET" && req.method !== "HEAD" && req.headers["x-brain-request"] !== "1") {
+        if (who.kind === "session" && req.method !== "GET" && req.method !== "HEAD" && req.headers["x-brain-request"] !== "1") {
           throw new HttpError(403, "Missing X-Brain-Request header", "csrf");
         }
+        if (who.kind === "legacy") res.setHeader("X-Brain-Warning", "shared-token; create a device key in Settings > Devices and access");
       }
       if (pathname === "/api/v1/events" && req.method === "GET") return events(req, res);
       const m = api.match(req.method ?? "GET", pathname);
       if (m === null) throw new HttpError(404, "No such endpoint", "no_route");
       if (m === "method") throw new HttpError(405, "Method not allowed", "method");
-      const out = await m.handler(makeCtx(req, res, url, m.params));
+      if (!isPublic && who) {
+        if (m.need === "session" ? who.kind !== "session" : !scopeAllows(who.scope, m.need)) {
+          const what = m.need === "session" ? "a password login in the web app" : `the "${m.need}" scope`;
+          throw new HttpError(403, `This key can't do that; it needs ${what}.`, "scope");
+        }
+      }
+      const out = await m.handler(makeCtx(req, res, url, m.params, who));
       if (!res.headersSent && !res.writableEnded) sendJson(res, 200, out ?? { ok: true });
       return;
     }
@@ -141,6 +161,7 @@ export async function createApp(env: Env): Promise<App> {
     git,
     cfg,
     vault,
+    devices,
     listen: () =>
       new Promise((resolve) => {
         server.listen(env.port, env.host, () => {

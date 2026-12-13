@@ -4,6 +4,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { formatDate } from "./dates.js";
 import type { Brain } from "./brain.js";
+import { scopeAllows, type Scope } from "./devices.js";
 import { readBody, sendJson } from "./http.js";
 import { naturalCompare } from "./paths.js";
 import { HttpError } from "./vault.js";
@@ -299,6 +300,11 @@ function rpcError(id: RpcMsg["id"], code: number, message: string) {
   return { jsonrpc: "2.0", id: id ?? null, error: { code, message } };
 }
 
+/** Read-only tools need the "read" scope; everything else needs "write". */
+export function toolNeed(t: Tool): Scope {
+  return t.annotations?.readOnlyHint === true ? "read" : "write";
+}
+
 export class McpServer {
   tools: Tool[];
   private byName: Map<string, Tool>;
@@ -308,7 +314,7 @@ export class McpServer {
     this.byName = new Map(this.tools.map((t) => [t.name, t]));
   }
 
-  async handle(req: IncomingMessage, res: ServerResponse) {
+  async handle(req: IncomingMessage, res: ServerResponse, scope: Scope = "full") {
     if (req.method !== "POST") {
       res.writeHead(405, { Allow: "POST" });
       res.end();
@@ -325,7 +331,7 @@ export class McpServer {
     const msgs = (batch ? body : [body]) as RpcMsg[];
     const out: unknown[] = [];
     for (const m of msgs) {
-      const r = await this.dispatch(m);
+      const r = await this.dispatch(m, scope);
       if (r) out.push(r);
     }
     if (out.length === 0) {
@@ -336,7 +342,7 @@ export class McpServer {
     sendJson(res, 200, batch ? out : out[0]);
   }
 
-  private async dispatch(m: RpcMsg): Promise<unknown | null> {
+  private async dispatch(m: RpcMsg, scope: Scope): Promise<unknown | null> {
     if (!m || typeof m !== "object" || m.jsonrpc !== "2.0") return rpcError(null, -32600, "Invalid Request");
     const isNotification = m.id === undefined;
     if (!m.method) return null; // a response from the client; ignore
@@ -357,12 +363,19 @@ export class McpServer {
           return {
             jsonrpc: "2.0",
             id: m.id,
-            result: { tools: this.tools.map(({ name, description, inputSchema, annotations }) => ({ name, description, inputSchema, annotations })) },
+            result: {
+              tools: this.tools
+                .filter((t) => scopeAllows(scope, toolNeed(t)))
+                .map(({ name, description, inputSchema, annotations }) => ({ name, description, inputSchema, annotations })),
+            },
           };
         case "tools/call": {
           const name = String(m.params?.name ?? "");
           const tool = this.byName.get(name);
           if (!tool) return rpcError(m.id, -32602, `Unknown tool: ${name}`);
+          if (!scopeAllows(scope, toolNeed(tool))) {
+            return { jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: `Error: this key is read-only, so it can't use ${name}.` }], isError: true } };
+          }
           const args = (m.params?.arguments ?? {}) as Json;
           try {
             const value = await tool.run(args);

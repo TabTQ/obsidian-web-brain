@@ -7,7 +7,7 @@ import { applyTemplate, formatDate, parseDate } from "./dates.js";
 import { MetadataIndex } from "./metadata.js";
 import { basename, dirname, extname, isHidden, isMarkdown, naturalCompare, safeVaultPath, stem } from "./paths.js";
 import { parseFrontmatter } from "./parser.js";
-import { search, type SearchResult } from "./search.js";
+import { search, type SearchResult, type SearchSort } from "./search.js";
 import { etagOf, HttpError, Vault, type ChangeSource } from "./vault.js";
 
 export interface VaultSettings {
@@ -174,7 +174,7 @@ export class Brain extends EventEmitter {
     return this.index.outgoing(this.resolvePathArg(p));
   }
 
-  search(q: string, opts?: { limit?: number }): SearchResult[] {
+  search(q: string, opts?: { limit?: number; sort?: SearchSort }): SearchResult[] {
     return search(this.index, q, opts);
   }
 

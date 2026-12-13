@@ -3,6 +3,8 @@
 import * as fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import * as path from "node:path";
+import type { Principal } from "./auth.js";
+import type { Scope } from "./devices.js";
 import { HttpError } from "./vault.js";
 
 export type Handler = (ctx: Ctx) => Promise<unknown> | unknown;
@@ -12,30 +14,43 @@ export interface Ctx {
   res: ServerResponse;
   url: URL;
   params: Record<string, string>;
+  /** Authenticated caller (null only on public routes). */
+  who: Principal | null;
   query: (k: string) => string | null;
   json: <T = Record<string, unknown>>() => Promise<T>;
   raw: (limit?: number) => Promise<Buffer>;
 }
 
+/** What a route needs: a scope, or a browser session (password login). */
+export type Need = Scope | "session";
+
 interface Route {
   method: string;
   parts: string[];
   handler: Handler;
+  need: Need;
+}
+
+export interface RouteMatch {
+  handler: Handler;
+  params: Record<string, string>;
+  need: Need;
 }
 
 export class Router {
   private routes: Route[] = [];
 
-  add(method: string, pattern: string, handler: Handler) {
-    this.routes.push({ method, parts: pattern.split("/").filter(Boolean), handler });
+  /** Reads default to the "read" scope and changes to "write"; pass `need` for more. */
+  add(method: string, pattern: string, handler: Handler, need?: Need) {
+    this.routes.push({ method, parts: pattern.split("/").filter(Boolean), handler, need: need ?? (method === "GET" ? "read" : "write") });
     return this;
   }
-  get(p: string, h: Handler) { return this.add("GET", p, h); }
-  post(p: string, h: Handler) { return this.add("POST", p, h); }
-  put(p: string, h: Handler) { return this.add("PUT", p, h); }
-  delete(p: string, h: Handler) { return this.add("DELETE", p, h); }
+  get(p: string, h: Handler, need?: Need) { return this.add("GET", p, h, need); }
+  post(p: string, h: Handler, need?: Need) { return this.add("POST", p, h, need); }
+  put(p: string, h: Handler, need?: Need) { return this.add("PUT", p, h, need); }
+  delete(p: string, h: Handler, need?: Need) { return this.add("DELETE", p, h, need); }
 
-  match(method: string, pathname: string): { handler: Handler; params: Record<string, string> } | null | "method" {
+  match(method: string, pathname: string): RouteMatch | null | "method" {
     const segs = pathname.split("/").filter(Boolean);
     let methodMismatch = false;
     for (const r of this.routes) {
@@ -54,7 +69,7 @@ export class Router {
         methodMismatch = true;
         continue;
       }
-      return { handler: r.handler, params };
+      return { handler: r.handler, params, need: r.need };
     }
     return methodMismatch ? "method" : null;
   }
@@ -78,13 +93,14 @@ export function readBody(req: IncomingMessage, limit: number): Promise<Buffer> {
   });
 }
 
-export function makeCtx(req: IncomingMessage, res: ServerResponse, url: URL, params: Record<string, string>): Ctx {
+export function makeCtx(req: IncomingMessage, res: ServerResponse, url: URL, params: Record<string, string>, who: Principal | null = null): Ctx {
   let jsonCache: unknown;
   return {
     req,
     res,
     url,
     params,
+    who,
     query: (k) => url.searchParams.get(k),
     json: async <T>() => {
       if (jsonCache !== undefined) return jsonCache as T;

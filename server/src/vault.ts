@@ -36,6 +36,8 @@ export function etagOf(data: string | Buffer): string {
 
 export class Vault extends EventEmitter {
   readonly root: string;
+  /** Root with symlinks resolved, used to keep every path inside the vault. */
+  private realRoot: string;
   /** Hashes of writes made by this process, used to ignore our own watcher events. */
   private ownWrites = new Map<string, { hash: string; at: number }>();
   private watcher: fs.FSWatcher | null = null;
@@ -47,13 +49,42 @@ export class Vault extends EventEmitter {
     super();
     this.root = path.resolve(root);
     fs.mkdirSync(this.root, { recursive: true });
+    this.realRoot = fs.realpathSync(this.root);
   }
 
   abs(p: string): string {
     const rel = safeVaultPath(p);
     const full = path.join(this.root, rel);
     if (full !== this.root && !full.startsWith(this.root + path.sep)) throw new PathError("Path escapes vault");
+    this.mustStayInside(full);
     return full;
+  }
+
+  /**
+   * Follow symlinks on the part of the path that exists, so a symlinked
+   * folder can't be used to read or write outside the vault.
+   */
+  private mustStayInside(full: string) {
+    let probe = full;
+    for (;;) {
+      try {
+        const real = fs.realpathSync(probe);
+        if (real !== this.realRoot && !real.startsWith(this.realRoot + path.sep)) throw new PathError("Path escapes vault");
+        return;
+      } catch (e) {
+        if (e instanceof PathError) throw e;
+        const up = path.dirname(probe);
+        if (up === probe) return;
+        probe = up;
+      }
+    }
+  }
+
+  /** Hidden files (.git, .trash, dotfiles) are never readable through the note API. */
+  private visible(p: string): string {
+    const rel = safeVaultPath(p);
+    if (isHidden(rel)) throw new HttpError(404, `Not found: ${p}`, "not_found");
+    return rel;
   }
 
   async exists(p: string): Promise<boolean> {
@@ -104,7 +135,7 @@ export class Vault extends EventEmitter {
   }
 
   async readText(p: string): Promise<{ content: string; etag: string; stat: FileStat }> {
-    const full = this.abs(p);
+    const full = this.abs(this.visible(p));
     let buf: Buffer;
     try {
       buf = await fsp.readFile(full);
@@ -117,7 +148,7 @@ export class Vault extends EventEmitter {
 
   async readBinary(p: string): Promise<Buffer> {
     try {
-      return await fsp.readFile(this.abs(p));
+      return await fsp.readFile(this.abs(this.visible(p)));
     } catch {
       throw new HttpError(404, `Not found: ${p}`, "not_found");
     }

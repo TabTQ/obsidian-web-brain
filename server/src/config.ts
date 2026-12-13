@@ -23,6 +23,10 @@ export interface ConfigData {
   passwordHash: string | null;
   sessionSecret: string;
   mcpToken: string | null;
+  /** True once the shared token has been retired in favour of device keys. */
+  legacyTokenRetired: boolean;
+  /** Notes pinned to the top of Home (web and phone). */
+  pinned: string[];
   settings: VaultSettings;
   git: GitConfig;
 }
@@ -63,6 +67,8 @@ export class Config {
   readonly file: string;
   /** One-time code required for first-run setup (printed to the service log). */
   setupCode: string | null = null;
+  /** When the shared (legacy) token was last used, for the retire warning. Not persisted. */
+  legacyTokenLastUsed: number | null = null;
 
   constructor(public dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -74,6 +80,8 @@ export class Config {
         passwordHash: raw.passwordHash ?? null,
         sessionSecret: raw.sessionSecret ?? randomBytes(32).toString("hex"),
         mcpToken: raw.mcpToken ?? null,
+        legacyTokenRetired: raw.legacyTokenRetired === true,
+        pinned: Array.isArray(raw.pinned) ? raw.pinned.filter((p: unknown) => typeof p === "string") : [],
         settings: { ...DEFAULT_SETTINGS, ...(raw.settings ?? {}) },
         git: { ...DEFAULT_GIT, ...(raw.git ?? {}) },
       };
@@ -83,6 +91,8 @@ export class Config {
         passwordHash: null,
         sessionSecret: randomBytes(32).toString("hex"),
         mcpToken: null,
+        legacyTokenRetired: false,
+        pinned: [],
         settings: { ...DEFAULT_SETTINGS },
         git: { ...DEFAULT_GIT },
       };
@@ -96,7 +106,7 @@ export class Config {
   }
 
   get setupComplete(): boolean {
-    return !!this.data.passwordHash && !!this.data.mcpToken;
+    return !!this.data.passwordHash && (!!this.data.mcpToken || this.data.legacyTokenRetired);
   }
 
   save() {
@@ -128,8 +138,17 @@ export class Config {
 
   rotateToken(): string {
     this.data.mcpToken = "brain_" + randomBytes(24).toString("base64url");
+    this.data.legacyTokenRetired = false;
     this.save();
     return this.data.mcpToken;
+  }
+
+  /** Turn the shared token off for good; device keys take over. */
+  retireToken() {
+    this.data.mcpToken = null;
+    this.data.legacyTokenRetired = true;
+    this.legacyTokenLastUsed = null;
+    this.save();
   }
 
   finishSetup() {
