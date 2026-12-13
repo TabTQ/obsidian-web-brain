@@ -1,0 +1,5 @@
+<resources>
+    <string name="widget_description">Capture a thought, open today\'s note, or search</string>
+    <string name="widget_label">Brain quick capture</string>
+    <string name="tile_label">Capture</string>
+</resources>
