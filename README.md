@@ -78,7 +78,7 @@ BRAIN_DATA_DIR=.dev-data npm run dev:server     # API on http://127.0.0.1:8090
 npm run dev:web                                 # UI on http://localhost:5173 (proxies /api and /mcp)
 ```
 
-On first start the server prints a **one-time setup code**, which is also written to `$BRAIN_DATA_DIR/setup-code.txt`. Open the UI, enter the code and choose a password. The UI then shows your MCP token.
+On first start the server prints a **one-time setup code**, which is also written to `$BRAIN_DATA_DIR/setup-code.txt`. Open the UI, enter the code and choose a password. The UI then shows your first device key (it starts with `brk_` and is shown only once).
 
 ## Deploy (any Debian/Ubuntu host or container)
 
@@ -120,11 +120,24 @@ What happens on connect:
 
 ## Use it from Claude Code
 
-**Register the MCP server.** Settings → MCP access shows the exact command:
+**Register the MCP server.** Give each computer its own key in Settings → Devices and access. Creating a key shows the exact command:
 ```bash
 claude mcp add --transport http --scope user brain https://brain.<your-tailnet>.ts.net/mcp \
-  --header "Authorization: Bearer <token>"
+  --header "Authorization: Bearer <device key>"
 ```
+
+## Devices and access
+
+Each computer or phone gets its own key with one of three scopes:
+- **Read only:** read and search notes (MCP shows only the read tools).
+- **Read and write:** also create and edit notes, but not settings, git sync or keys.
+- **Full access:** everything.
+
+You can see when each key was last used, change its scope, or revoke it without touching the others. Keys are stored only as SHA-256 hashes in `$BRAIN_DATA_DIR/devices.json`.
+
+**Pair a phone:** Settings → Devices and access → Pair a phone shows a QR code (`brain://pair?url=…&code=…`) and a 6-digit code. Codes work once, last 10 minutes, and five wrong tries cancel every open code. The phone calls `POST /api/v1/devices/pair/finish` and receives its key.
+
+**Older installs:** the single shared token keeps working (responses carry an `X-Brain-Warning` header) until you turn it off in Settings. Turn it off once every device has its own key.
 
 **For automatic, targeted use**, install the client kit from `clients/claude-code/`. It contains:
 - **A `CLAUDE.md` section.** It tells Claude to run one or two targeted searches and read only the relevant notes (never bulk-read the vault), save only durable knowledge, and log work to the daily note.
@@ -145,11 +158,11 @@ The installer is idempotent. It merges into existing `CLAUDE.md` and `settings.j
 
 - **Network:** the server binds to `127.0.0.1` only. Tailscale Serve terminates HTTPS, so credentials never cross the network unencrypted. Requests from another origin are rejected.
 - **Web UI login:** a password hashed with scrypt, and an HMAC-signed session cookie that is `HttpOnly`, `Secure` and `SameSite=Strict`. State-changing requests must carry an `X-Brain-Request` header (CSRF defence). Repeated failed logins are throttled.
-- **API and MCP clients:** a bearer token, which can be rotated in Settings.
+- **API and MCP clients:** one bearer key per device, with a read, write or full scope, each revocable on its own. Settings, git sync and key management need full access.
 - **First-run setup:** requires a one-time code that is only readable on the server.
 - **Rendering:** markdown is rendered with raw HTML disabled, and vault SVG/HTML files are served with a sandbox CSP.
 - **Secrets on disk:** `config.json` and `deploy_key` are mode 0600 and kept outside the vault. The `.trash/` folder is git-ignored.
-- **Paths:** path traversal is rejected, and hidden paths (`.git`, `.trash`) are not writable through the API.
+- **Paths:** path traversal and symlinks that point outside the vault are rejected, and hidden paths (`.git`, `.trash`) can't be read or written through the API.
 
 ## Tests
 

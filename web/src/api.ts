@@ -59,6 +59,21 @@ export interface SearchResult {
   path: string;
   matches: { line: number; text: string; ranges: [number, number][] }[];
   nameMatch: boolean;
+  score?: number;
+}
+export type Scope = "read" | "write" | "full";
+export interface Device {
+  id: string;
+  name: string;
+  scope: Scope;
+  hint: string;
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+export interface DevicesInfo {
+  devices: Device[];
+  sharedToken: { active: boolean; lastUsedAt: number | null };
+  pendingPairings: number;
 }
 export interface Backlink {
   source: string;
@@ -124,12 +139,24 @@ export interface GraphData {
 
 export const api = {
   setupStatus: () => request<{ setupComplete: boolean }>("GET", "/setup/status"),
-  setup: (code: string, password: string) => request<{ ok: boolean; mcpToken: string }>("POST", "/setup", { code, password }),
+  setup: (code: string, password: string) => request<{ ok: boolean; mcpToken: string; device?: Device }>("POST", "/setup", { code, password }),
+  health: () => request<{ ok: boolean; service: string; version: string; setupComplete: boolean }>("GET", "/health"),
   login: (password: string) => request<{ ok: boolean }>("POST", "/auth/login", { password }),
   logout: () => request("POST", "/auth/logout"),
   me: () => request("GET", "/auth/me"),
-  token: () => request<{ token: string }>("GET", "/auth/token"),
+  token: () => request<{ token: string | null; retired: boolean; lastUsedAt: number | null }>("GET", "/auth/token"),
   rotateToken: () => request<{ token: string }>("POST", "/auth/token/rotate"),
+  retireToken: () => request<{ ok: boolean }>("POST", "/auth/token/retire"),
+
+  devices: () => request<DevicesInfo>("GET", "/devices"),
+  createDevice: (name: string, scope: Scope) => request<{ key: string; device: Device }>("POST", "/devices", { name, scope }),
+  updateDevice: (id: string, patch: { name?: string; scope?: Scope }) => request<Device>("PUT", "/devices/" + encodeURIComponent(id), patch),
+  revokeDevice: (id: string) => request<{ ok: boolean }>("DELETE", "/devices/" + encodeURIComponent(id)),
+  startPairing: (name: string, scope: Scope) => request<{ code: string; expiresAt: number }>("POST", "/devices/pair/start", { name, scope }),
+  cancelPairing: (code: string) => request<{ ok: boolean }>("POST", "/devices/pair/cancel", { code }),
+  pins: () => request<{ paths: string[] }>("GET", "/pins"),
+  setPins: (paths: string[]) => request<{ paths: string[] }>("PUT", "/pins", { paths }),
+  capture: (text: string, to: "daily" | "note" | "new" = "daily", extra: { path?: string; title?: string } = {}) => request<{ path: string; replayed?: boolean }>("POST", "/capture", { text, to, ...extra }),
   changePassword: (current: string, next: string) => request("POST", "/auth/password", { current, next }),
 
   tree: () => request<{ files: TreeFile[]; folders: string[] }>("GET", "/tree"),
@@ -145,7 +172,7 @@ export const api = {
   backlinks: (path: string) => request<Backlink[]>("GET", "/backlinks" + q({ path })),
   outgoing: (path: string) => request<Outgoing[]>("GET", "/outgoing" + q({ path })),
   resolve: (link: string, source: string) => request<{ path: string | null }>("GET", "/resolve" + q({ link, source })),
-  search: (query: string, limit = 200) => request<{ query: string; results: SearchResult[] }>("GET", "/search" + q({ q: query, limit })),
+  search: (query: string, limit = 200, sort: "relevance" | "path" = "relevance") => request<{ query: string; results: SearchResult[] }>("GET", "/search" + q({ q: query, limit, sort })),
   switcher: (query: string, limit = 50) => request<{ path: string; alias?: string; score: number; ranges: [number, number][] }[]>("GET", "/switcher" + q({ q: query, limit })),
   tags: () => request<Record<string, number>>("GET", "/tags"),
   properties: () => request<{ name: string; type: string; count: number }[]>("GET", "/properties"),

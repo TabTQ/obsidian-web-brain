@@ -5,9 +5,10 @@ import { AUDIO_EXT, IMAGE_EXT, VIDEO_EXT, basename, clear, debounce, dirname, ex
 import { completionData, NoteEditor } from "../editor/editor";
 import { editorHooks } from "../editor/hooks";
 import { conflictsView, renderGitStatus } from "./git";
-import { GraphView } from "./graph";
+import type { GraphView } from "./graph";
 import { confirmDialog, notice, prompt, suggest, type SuggestItem } from "./modal";
 import { openSettings } from "./settings";
+import { openQuick } from "./quick";
 import { FileTree, RightPanel, SearchPanel, TagsPanel, contextMenu } from "./sidebar";
 
 type TabKind = "note" | "file" | "graph" | "conflicts" | "empty";
@@ -45,6 +46,9 @@ export class App {
   private tabContent!: HTMLElement;
   private leftPane!: HTMLElement;
   private rightPane!: HTMLElement;
+  private leftBody!: HTMLElement;
+  private leftToggle!: HTMLElement;
+  private scrim!: HTMLElement;
   private leftTab: "files" | "search" | "tags" = "files";
   private tree!: FileTree;
   private searchPanel!: SearchPanel;
@@ -106,20 +110,8 @@ export class App {
   // ---------------- layout ----------------
 
   private buildLayout() {
-    const ribbonBtn = (ic: string, title: string, fn: () => void) => h("button", { class: "icon-btn ribbon-btn", title, "aria-label": title, onclick: fn }, icon(ic, 18));
-    const ribbon = h(
-      "div",
-      { class: "ribbon" },
-      ribbonBtn("sidebarLeft", "Toggle left sidebar", () => this.toggleLeft()),
-      ribbonBtn("files", "Files", () => this.showLeft("files")),
-      ribbonBtn("search", "Search (Ctrl+Shift+F)", () => this.openSearch()),
-      ribbonBtn("tag", "Tags", () => this.showLeft("tags")),
-      ribbonBtn("graph", "Graph view", () => this.openGraph()),
-      ribbonBtn("calendar", "Open today's daily note (Ctrl+Shift+D)", () => void this.openDaily()),
-      ribbonBtn("command", "Command palette (Ctrl+P)", () => this.openPalette()),
-      h("div", { class: "ribbon-spacer" }),
-      ribbonBtn("settings", "Settings", () => this.settings()),
-    );
+    const narrow = this.isNarrow();
+    const btn = (ic: string, title: string, fn: () => void, cls = "icon-btn") => h("button", { class: cls, title, "aria-label": title, onclick: fn }, icon(ic, 17));
     this.tree = new FileTree({
       open: (p, nt) => void this.openFile(p, nt),
       newNote: (folder) => void this.newNote(folder),
@@ -134,23 +126,101 @@ export class App {
       (p, line, nt) => void this.openFile(p, nt, line ?? undefined),
       (link, source) => void this.openLink(link, source, false),
     );
-    this.leftPane = h("div", { class: "sidebar sidebar-left" + (localStorage.getItem("brain.left") === "0" ? " is-collapsed" : "") });
-    this.rightPane = h("div", { class: "sidebar sidebar-right" + (localStorage.getItem("brain.right") === "0" ? " is-collapsed" : "") }, this.right.el);
+    const leftClosed = narrow || localStorage.getItem("brain.left") === "0";
+    const rightClosed = narrow || localStorage.getItem("brain.right") === "0";
+    this.leftPane = h("div", { class: "sidebar sidebar-left" + (leftClosed ? " is-collapsed" : "") });
+    this.rightPane = h("div", { class: "sidebar sidebar-right" + (rightClosed ? " is-collapsed" : "") }, this.right.el);
+    this.leftBody = h("div", { class: "panel" });
+    const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl";
+    this.leftPane.append(
+      h(
+        "div",
+        { class: "side-head" },
+        h("div", { class: "brand" }, h("span", { class: "brand-mark" }), "Brain"),
+        btn("edit", "New note (Ctrl+N)", () => void this.newNote("")),
+        btn("sidebarLeft", "Hide sidebar", () => this.toggleLeft()),
+      ),
+      h("div", { class: "side-search", role: "button", tabindex: "0", onclick: () => this.openQuick(), onkeydown: (e: KeyboardEvent) => e.key === "Enter" && this.openQuick() }, icon("search", 15), h("span", null, "Search or jump to…"), h("kbd", null, `${mod} K`)),
+      this.leftBody,
+      h(
+        "div",
+        { class: "side-foot" },
+        btn("graph", "Graph view (Ctrl+G)", () => this.openGraph()),
+        btn("calendar", "Today's daily note (Ctrl+Shift+D)", () => void this.openDaily()),
+        btn("command", "Commands (Ctrl+P)", () => this.openPalette()),
+        h("span", { class: "spacer" }),
+        btn("sun", "Light or dark theme", () => this.toggleTheme()),
+        btn("settings", "Settings (Ctrl+,)", () => this.settings()),
+      ),
+    );
     this.tabBar = h("div", { class: "tab-bar" });
     this.tabContent = h("div", { class: "tab-content" });
     this.gitEl = h("span", { class: "status-git" });
-    this.wordCount = h("span", { class: "status-item muted" });
+    this.wordCount = h("span", { class: "status-item" });
     this.status = h("div", { class: "status-bar" }, this.wordCount, h("span", { class: "status-spacer" }), this.gitEl);
+    this.leftToggle = btn("sidebarLeft", "Show sidebar", () => this.toggleLeft());
     const main = h(
       "div",
       { class: "main" },
-      h("div", { class: "tab-strip" }, this.tabBar, h("button", { class: "icon-btn", title: "New tab", onclick: () => this.newEmptyTab() }, icon("plus")), h("button", { class: "icon-btn", title: "Toggle right sidebar", onclick: () => this.toggleRight() }, icon("sidebarRight"))),
+      h(
+        "div",
+        { class: "tab-strip" },
+        this.leftToggle,
+        this.tabBar,
+        btn("plus", "New tab", () => this.newEmptyTab()),
+        btn("sidebarRight", "Links and outline", () => this.toggleRight()),
+      ),
       this.tabContent,
+      this.status,
     );
-    this.root.replaceChildren(h("div", { class: "app" }, ribbon, this.leftPane, main, this.rightPane), this.status);
+    this.scrim = h("div", { class: "scrim", onclick: () => this.closeDrawers() });
+    this.root.replaceChildren(h("div", { class: "app" }, this.leftPane, main, this.rightPane, this.scrim));
     this.addResizer(this.leftPane, "left");
     this.addResizer(this.rightPane, "right");
-    this.showLeft("files");
+    this.showLeft("files", false);
+    this.syncChrome();
+    window.matchMedia("(max-width: 900px)").addEventListener("change", (e) => {
+      if (e.matches) this.closeDrawers();
+      else {
+        this.leftPane.classList.toggle("is-collapsed", localStorage.getItem("brain.left") === "0");
+        this.rightPane.classList.toggle("is-collapsed", localStorage.getItem("brain.right") === "0");
+        this.syncChrome();
+      }
+    });
+  }
+
+  private isNarrow() {
+    return window.matchMedia("(max-width: 900px)").matches;
+  }
+
+  /** Keep the "show sidebar" button and the drawer scrim in step with the panes. */
+  private syncChrome() {
+    const leftOpen = !this.leftPane.classList.contains("is-collapsed");
+    const rightOpen = !this.rightPane.classList.contains("is-collapsed");
+    this.leftToggle.hidden = leftOpen && !this.isNarrow();
+    this.scrim.classList.toggle("is-on", this.isNarrow() && (leftOpen || rightOpen));
+  }
+
+  private closeDrawers() {
+    this.leftPane.classList.add("is-collapsed");
+    this.rightPane.classList.add("is-collapsed");
+    this.syncChrome();
+  }
+
+  private toggleTheme() {
+    const cur = document.documentElement.classList.contains("theme-dark") ? "dark" : "light";
+    localStorage.setItem("brain.theme", cur === "dark" ? "light" : "dark");
+    this.applyTheme();
+  }
+
+  openQuick(initial = "") {
+    openQuick({
+      initial,
+      files: () => this.files,
+      commands: () => this.commands.filter((c) => !c.when || c.when()).map((c) => ({ name: c.name, hotkey: c.hotkey, run: c.run })),
+      open: (p, nt, line) => void this.openFile(p, nt, line),
+      create: (name, nt) => void this.openLink(name, this.active?.path ?? "", nt),
+    });
   }
 
   private addResizer(pane: HTMLElement, side: "left" | "right") {
@@ -177,31 +247,36 @@ export class App {
     });
   }
 
-  private showLeft(tab: "files" | "search" | "tags") {
+  private showLeft(tab: "files" | "search" | "tags", reveal = true) {
     this.leftTab = tab;
-    this.leftPane.classList.remove("is-collapsed");
-    localStorage.setItem("brain.left", "1");
-    const resizer = this.leftPane.querySelector(".resizer");
+    if (reveal) {
+      this.leftPane.classList.remove("is-collapsed");
+      if (!this.isNarrow()) localStorage.setItem("brain.left", "1");
+      this.syncChrome();
+    }
     const panel = tab === "files" ? this.tree.el : tab === "search" ? this.searchPanel.el : this.tagsPanel.el;
-    this.leftPane.replaceChildren(
+    this.leftBody.replaceChildren(
       h(
         "div",
-        { class: "panel-tabs" },
-        ...(["files", "search", "tags"] as const).map((t) => h("button", { class: "panel-tab" + (t === tab ? " is-active" : ""), onclick: () => this.showLeft(t) }, t[0].toUpperCase() + t.slice(1))),
+        { class: "panel-tabs", role: "tablist" },
+        ...(["files", "search", "tags"] as const).map((t) => h("button", { class: "panel-tab" + (t === tab ? " is-active" : ""), role: "tab", "aria-selected": String(t === tab), onclick: () => this.showLeft(t) }, t[0].toUpperCase() + t.slice(1))),
       ),
       panel,
     );
-    if (resizer) this.leftPane.append(resizer);
     if (tab === "tags") void this.tagsPanel.refresh();
   }
 
   private toggleLeft() {
     const c = this.leftPane.classList.toggle("is-collapsed");
-    localStorage.setItem("brain.left", c ? "0" : "1");
+    if (!this.isNarrow()) localStorage.setItem("brain.left", c ? "0" : "1");
+    else if (!c) this.rightPane.classList.add("is-collapsed");
+    this.syncChrome();
   }
   private toggleRight() {
     const c = this.rightPane.classList.toggle("is-collapsed");
-    localStorage.setItem("brain.right", c ? "0" : "1");
+    if (!this.isNarrow()) localStorage.setItem("brain.right", c ? "0" : "1");
+    else if (!c) this.leftPane.classList.add("is-collapsed");
+    this.syncChrome();
   }
 
   openSearch(q?: string) {
@@ -380,6 +455,7 @@ export class App {
   }
 
   async openFile(path: string, newTab = false, line?: number, subpath?: string) {
+    if (this.isNarrow()) this.closeDrawers();
     const existing = this.findTab(path);
     if (existing) {
       this.activate(existing);
@@ -530,12 +606,24 @@ export class App {
   }
 
   openGraph(newTab = false, local = false) {
+    void this.openGraphAsync(newTab, local);
+  }
+
+  /** The graph (d3-force) is loaded on first use so the first page load stays small. */
+  private async openGraphAsync(newTab: boolean, local: boolean) {
     const existing = this.tabs.find((t) => t.kind === "graph");
     if (existing && !local) return this.activate(existing);
     if (local) localStorage.setItem("brain.graph", JSON.stringify({ ...JSON.parse(localStorage.getItem("brain.graph") ?? "{}"), local: true }));
     const activePath = this.active?.kind === "note" ? this.active.path : null;
+    let mod: typeof import("./graph");
+    try {
+      mod = await import("./graph");
+    } catch {
+      notice("Couldn't load the graph view. Check your connection and try again.", "error");
+      return;
+    }
     const t = this.makeTab("graph", null);
-    const g = new GraphView(() => activePath ?? this.tabs.find((x) => x.kind === "note")?.path ?? null, (p, nt) => void this.openFile(p, nt));
+    const g = new mod.GraphView(() => activePath ?? this.tabs.find((x) => x.kind === "note")?.path ?? null, (p, nt) => void this.openFile(p, nt));
     t.graph = g;
     t.el.className = "view graph-tab";
     t.el.append(g.el);
@@ -719,6 +807,7 @@ export class App {
       }
     };
     this.commands = [
+      { id: "quick", name: "Quick search: notes, text and commands", hotkey: "Ctrl+K", run: () => this.openQuick() },
       { id: "switcher", name: "Quick switcher: open note", hotkey: "Ctrl+O", run: () => this.openSwitcher() },
       { id: "new", name: "Create new note", hotkey: "Ctrl+N", run: () => this.newNote("") },
       { id: "new-folder", name: "Create new folder", run: () => this.newFolder("") },
@@ -748,16 +837,13 @@ export class App {
       { id: "git-pull", name: "Git: pull from remote", run: git(() => api.gitPull(), "Pulled") },
       { id: "git-conflicts", name: "Git: resolve conflicts", run: () => this.openConflicts() },
       { id: "settings", name: "Open settings", hotkey: "Ctrl+,", run: () => this.settings() },
-      { id: "mcp", name: "Show MCP access (token & Claude Code command)", run: () => this.settings("MCP access") },
+      { id: "devices", name: "Devices and access: keys and phone pairing", run: () => this.settings("Devices and access") },
+      { id: "mcp", name: "Show MCP access (Claude Code command)", run: () => this.settings("MCP access") },
       { id: "trash", name: "Open trash", run: () => this.settings("Trash") },
       {
         id: "theme",
         name: "Toggle light/dark theme",
-        run: () => {
-          const cur = document.documentElement.classList.contains("theme-dark") ? "dark" : "light";
-          localStorage.setItem("brain.theme", cur === "dark" ? "light" : "dark");
-          this.applyTheme();
-        },
+        run: () => this.toggleTheme(),
       },
       { id: "logout", name: "Log out", run: async () => { await api.logout(); location.reload(); } },
     ];
@@ -787,7 +873,8 @@ export class App {
           e.stopPropagation();
           fn();
         };
-        if (k === "o" && !e.shiftKey) run(() => this.openSwitcher());
+        if (k === "k" && !e.shiftKey) run(() => this.openQuick());
+        else if (k === "o" && !e.shiftKey) run(() => this.openSwitcher());
         else if (k === "p" && !e.shiftKey) run(() => this.openPalette());
         else if (k === "n" && !e.shiftKey) run(() => void this.newNote(""));
         else if (k === "e" && !e.shiftKey) run(() => this.toggleMode());

@@ -23,7 +23,8 @@
     "katex": "^0.19.1",
     "markdown-it": "^15.0.3",
     "markdown-it-footnote": "^4.0.0",
-    "mermaid": "^12.2.0"
+    "mermaid": "^12.4.1",
+    "qrcode-generator": "^2.0.4"
   },
   "devDependencies": {
     "@types/d3-force": "^3.0.10",

@@ -26,6 +26,7 @@ export function setupScreen(root: HTMLElement, done: (token: string) => void) {
       h(
         "form",
         { class: "auth-box", onsubmit: submit },
+        h("span", { class: "brand-mark" }),
         h("h1", null, "Welcome to Brain"),
         h("p", { class: "muted" }, "First-run setup. Enter the one-time setup code from the server log (", h("code", null, "journalctl -u brain"), ") or from ", h("code", null, "setup-code.txt"), " in the data directory, then choose a password."),
         code,
@@ -47,10 +48,11 @@ export function showTokenScreen(root: HTMLElement, token: string, next: () => vo
       h(
         "div",
         { class: "auth-box wide" },
-        h("h1", null, "Your MCP token"),
-        h("p", { class: "muted" }, "Claude Code on your devices uses this token to reach the brain. It is also shown later in Settings → MCP access."),
+        h("span", { class: "brand-mark" }),
+        h("h1", null, "Your first device key"),
+        h("p", { class: "muted" }, "This key lets Claude Code reach your brain. Copy it now: it is shown only once. You can make one key per device, and pair your phone, in Settings › Devices and access."),
         h("pre", { class: "token-box" }, token),
-        h("p", { class: "muted" }, "Add it to Claude Code on each device:"),
+        h("p", { class: "muted" }, "Add it to Claude Code on this device:"),
         h("pre", { class: "code-box" }, mcpCommand(token)),
         h("button", { class: "btn btn-primary", onclick: next }, "Continue to set up git sync"),
       ),
@@ -77,7 +79,7 @@ export function loginScreen(root: HTMLElement, done: () => void) {
     }
   };
   root.replaceChildren(
-    h("div", { class: "auth-screen" }, h("form", { class: "auth-box", onsubmit: submit }, h("h1", null, "Brain"), pw, err, h("button", { class: "btn btn-primary", type: "submit" }, "Unlock"))),
+    h("div", { class: "auth-screen" }, h("form", { class: "auth-box", onsubmit: submit }, h("span", { class: "brand-mark" }), h("h1", null, "Welcome back"), h("p", { class: "muted" }, "Enter your password to open your brain."), pw, err, h("button", { class: "btn btn-primary", type: "submit" }, "Unlock"))),
   );
   pw.focus();
 }
